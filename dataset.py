@@ -16,6 +16,7 @@ import tempfile
 from typing import Callable, Optional, Tuple
 
 import cv2
+from matplotlib_inline.backend_inline import show
 import numpy as np
 import rasterio
 import torch
@@ -58,8 +59,11 @@ class SmallMinesDataset(Dataset):
         mask_dir: str,
         transform: Optional[Callable] = None,
         mask_transform: Optional[Callable] = None,
-        # Source GeoTIFFs store bands in ascending Sentinel-2 order, i.e.
-        # band 1 = Blue (B2), band 2 = Green (B3), band 3 = Red (B4).
+        # 13-band stack (1-indexed, per SmallMines dataset spec):
+        #   1-10: Sentinel-2 L2A [blue, green, red, red edge 1-3, NIR,
+        #         red edge 4, swir1, swir2]
+        #   11-12: Sentinel-1 RTC + speckle filtered [vv, vh]
+        #   13: Copernicus DEM
         # Reading (3, 2, 1) maps Red/Green/Blue onto the R/G/B channels.
         rgb_bands: Tuple[int, int, int] = (3, 2, 1),
     ) -> None:
@@ -101,7 +105,7 @@ class SmallMinesDataset(Dataset):
         # # Masks are 1-band uint8 with values 0 (background) and 255 (mine).
         # # Any positive value is treated as "mine" and returned as float {0, 1}.
         # mask_tensor = torch.from_numpy((mask > 0).astype(np.float32))
-        # image_pil = self.retrieve_image(index)
+        # image = self.retrieve_image(index)
         mask = self.retrieve_mask(index)
         image = self.retrieve_image_cv2(index)
 
@@ -114,7 +118,7 @@ class SmallMinesDataset(Dataset):
     def retrieve_image(self, index: int) -> PILImage.Image:
         """Return the original image as a PIL Image."""
         img_path = f"{self.image_dir}/IMG_GH_{index+1:04d}_{self.year}.tif"
-        print(f"Loading image: {img_path}")
+        # print(f"Loading image: {img_path}")
         with rasterio.open(img_path) as src:
             image = src.read(list(self.rgb_bands)).astype(np.float32)
         image = np.nan_to_num(image, nan=0.0, posinf=0.0, neginf=0.0)
@@ -143,13 +147,13 @@ class SmallMinesDataset(Dataset):
             np.uint8
         )
 
-        lab = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2LAB)
-        l, a, b = cv2.split(lab)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        l = clahe.apply(l)
-        rgb_enhanced = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2RGB)
+        # lab = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2LAB)
+        # l, a, b = cv2.split(lab)
+        # clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        # l = clahe.apply(l)
+        # rgb_enhanced = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2RGB)
 
-        return PILImage.fromarray(rgb_enhanced).convert("RGB")
+        return PILImage.fromarray(rgb_u8).convert("RGB")
 
     def retrieve_mask(self, index: int) -> PILImage.Image:
         """Return the original mask as a PIL Image."""
