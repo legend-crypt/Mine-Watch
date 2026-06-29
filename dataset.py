@@ -13,16 +13,41 @@ import os
 import random
 import re
 import tempfile
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import cv2
-from matplotlib_inline.backend_inline import show
 import numpy as np
 import rasterio
+from rasterio.warp import transform_bounds
 import torch
 from torch.utils.data import ConcatDataset, Dataset, Subset
 import glob
 from PIL import Image as PILImage
+
+
+BLUE, GREEN, RED = 0, 1, 2
+RE1, RE2, RE3 = 3, 4, 5
+NIR, RE4 = 6, 7
+SWIR1, SWIR2 = 8, 9
+VV, VH = 10, 11
+DEM = 12
+
+EPS = 1e-8
+
+
+def _band_normalize(
+    band: np.ndarray, low: float = 1.0, high: float = 99.0
+) -> np.ndarray:
+    """Per-band percentile clip + linear scale to ``[0, 1]``.
+
+    Unlike ``_percentile_stretch`` (which stretches jointly across bands for
+    natural-looking RGB display), model-input bands are normalized
+    independently since each has its own physical reflectance range.
+    """
+    lo, hi = np.percentile(band, [low, high])
+    if hi <= lo:
+        return np.zeros_like(band, dtype=np.float32)
+    return np.clip((band - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
 
 
 def _percentile_stretch(
@@ -59,12 +84,6 @@ class SmallMinesDataset(Dataset):
         mask_dir: str,
         transform: Optional[Callable] = None,
         mask_transform: Optional[Callable] = None,
-        # 13-band stack (1-indexed, per SmallMines dataset spec):
-        #   1-10: Sentinel-2 L2A [blue, green, red, red edge 1-3, NIR,
-        #         red edge 4, swir1, swir2]
-        #   11-12: Sentinel-1 RTC + speckle filtered [vv, vh]
-        #   13: Copernicus DEM
-        # Reading (3, 2, 1) maps Red/Green/Blue onto the R/G/B channels.
         rgb_bands: Tuple[int, int, int] = (3, 2, 1),
     ) -> None:
         self.image_dir = image_dir
@@ -86,28 +105,12 @@ class SmallMinesDataset(Dataset):
         return len(self.image_files)
 
     def __getitem__(self, index: int):
-        # img_path = self.image_files[index]
-        # mask_path = self.mask_files[index]
-        # img_path = f"{self.image_dir}/IMG_GH_{index+1:04d}_{self.year}.tif"
-        # mask_path = f"{self.mask_dir}/MASK_GH_{index+1:04d}_{self.year}.tif"
-        # print(f"Loading image: {img_path}, mask: {mask_path}")
 
-        # with rasterio.open(img_path) as src:
-        #     image = src.read(list(self.rgb_bands)).astype(np.float32)
-        #     print(f"Image size: {image.size}")
-        # image = np.nan_to_num(image, nan=0.0, posinf=0.0, neginf=0.0)
-        # image = np.clip(image / _IMAGE_SCALE, 0.0, 1.0)
-        # # (C, H, W) float tensor in [0, 1]
-        # image_tensor = torch.from_numpy(image)
-
-        # with rasterio.open(mask_path) as src:
-        #     mask = src.read(1)
-        # # Masks are 1-band uint8 with values 0 (background) and 255 (mine).
-        # # Any positive value is treated as "mine" and returned as float {0, 1}.
-        # mask_tensor = torch.from_numpy((mask > 0).astype(np.float32))
         # image = self.retrieve_image(index)
         mask = self.retrieve_mask(index)
-        image = self.retrieve_image_cv2(index)
+        patch = self.retrieve_patch(index)
+        # image = self.retrieve_features(index)
+        image = self.engineer_features(patch)
 
         if self.transform is not None:
             image = self.transform(image)
@@ -147,12 +150,6 @@ class SmallMinesDataset(Dataset):
             np.uint8
         )
 
-        # lab = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2LAB)
-        # l, a, b = cv2.split(lab)
-        # clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        # l = clahe.apply(l)
-        # rgb_enhanced = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2RGB)
-
         return PILImage.fromarray(rgb_u8).convert("RGB")
 
     def retrieve_mask(self, index: int) -> PILImage.Image:
@@ -163,6 +160,171 @@ class SmallMinesDataset(Dataset):
             mask = src.read(1)
         msk_pil = PILImage.fromarray(mask.astype(np.uint8) * 255)
         return msk_pil.convert("L")
+
+    def retrieve_patch(self, index: int) -> np.ndarray:
+        img_path = f"{self.image_dir}/IMG_GH_{index+1:04d}_{self.year}.tif"
+        with rasterio.open(img_path) as src:
+            raw = src.read(range(1, src.count + 1)).astype(np.float32)
+        return raw
+
+    def retrieve_bounds(
+        self, index: int
+    ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+        """Return the patch footprint as ((south, west), (north, east)) in WGS84.
+
+        Source rasters are in a projected CRS (e.g. UTM), not lat/lon, so the
+        bounds must be reprojected to EPSG:4326 before they mean anything on
+        a Folium/Leaflet map.
+        """
+        img_path = f"{self.image_dir}/IMG_GH_{index+1:04d}_{self.year}.tif"
+        with rasterio.open(img_path) as src:
+            west, south, east, north = transform_bounds(
+                src.crs, "EPSG:4326", *src.bounds
+            )
+        return (south, west), (north, east)
+
+    def retrieve_coordinates(self, index: int) -> Tuple[float, float]:
+        """Return the (lat, lon) coordinates of the center of the patch."""
+        (south, west), (north, east) = self.retrieve_bounds(index)
+        return (south + north) / 2, (west + east) / 2
+
+    def compute_ndvi(self, patch):
+        """
+        NDVI = (NIR - Red) / (NIR + Red)
+        Range: [-1, 1]. Mining areas have very low / negative NDVI (no vegetation).
+        """
+        nir, red = patch[NIR], patch[RED]
+        return (nir - red) / (nir + red + EPS)
+
+    def compute_savi(self, patch, L=0.5):
+        """
+        SAVI = (NIR - Red) / (NIR + Red + L) * (1 + L)
+        L=0.5 is standard for moderate vegetation density.
+        Preferred over NDVI in low-vegetation / disturbed areas like mine sites.
+        """
+        nir, red = patch[NIR], patch[RED]
+        return ((nir - red) / (nir + red + L + EPS)) * (1 + L)
+
+    def compute_msavi(self, patch):
+        """
+        MSAVI = (2*NIR + 1 - sqrt((2*NIR+1)^2 - 8*(NIR-Red))) / 2
+        Self-adjusting soil factor — better than SAVI in highly disturbed soils.
+        """
+        nir, red = patch[NIR], patch[RED]
+        return (
+            2 * nir
+            + 1
+            - np.sqrt(np.maximum((2 * nir + 1) ** 2 - 8 * (nir - red), 0))
+        ) / 2
+
+    def compute_mndwi(self, patch):
+        """
+        MNDWI = (Green - SWIR1) / (Green + SWIR1)
+        Detects turbid water (mining ponds) and suppresses built-up areas.
+        HIGH mndwi = water/mining pond. Helps separate mine ponds from bare soil.
+        """
+        green, swir1 = patch[GREEN], patch[SWIR1]
+        return (green - swir1) / (green + swir1 + EPS)
+
+    def compute_ndwi(self, patch):
+        """
+        NDWI = (Green - NIR) / (Green + NIR)
+        General water body index. Mine tailings ponds are spectrally similar to water.
+        Differentiates water bodies from dry mining excavations.
+        """
+        green, nir = patch[GREEN], patch[NIR]
+        return (green - nir) / (green + nir + EPS)
+
+    def compute_ndbi(self, patch):
+        """
+        NDBI = (SWIR1 - NIR) / (SWIR1 + NIR)
+        Built-up / bare surface index. HIGH values = settlements, roads, bare soil, mines.
+        Helps flag candidate mining pixels; combine with NDVI to separate from vegetation.
+        Reduces false negatives for bare-excavation mining sites.
+        """
+        swir1, nir = patch[SWIR1], patch[NIR]
+        return (swir1 - nir) / (swir1 + nir + EPS)
+
+    def compute_bsi(self, patch):
+        """
+        BSI = ((SWIR1 + Red) - (NIR + Blue)) / ((SWIR1 + Red) + (NIR + Blue))
+        Bare Soil Index. HIGH = disturbed/bare soil and open mining excavations.
+        Mining areas have HIGH BSI; forest/crops have LOW BSI.
+        Specifically useful for distinguishing galamsey pits from intact forest.
+        """
+        swir1, red, nir, blue = (
+            patch[SWIR1],
+            patch[RED],
+            patch[NIR],
+            patch[BLUE],
+        )
+        return ((swir1 + red) - (nir + blue)) / (
+            (swir1 + red) + (nir + blue) + EPS
+        )
+
+    def compute_re_index(self, patch):
+        """
+        Red Edge index = (RE1 - Red) / (RE1 + Red)
+        Red Edge bands are sensitive to vegetation stress and canopy structure.
+        """
+        re1, red = patch[RE1], patch[RED]
+        return (re1 - red) / (re1 + red + EPS)
+
+    def compute_sar_ratio(self, patch):
+        """
+        SAR Cross-pol ratio = VH / VV
+        Mining pits, water bodies, and disturbed soil have distinct VH/VV ratios
+        compared to forest (which has high cross-pol return due to volume scattering).
+        """
+        vv, vh = patch[VV], patch[VH]
+        return vh / (vv + EPS)
+
+    def compute_terrain_features(self, patch):
+        """
+        Derive slope magnitude from DEM using finite differences.
+        Returns slope (H, W) — steeper = higher value.
+        """
+        dem = patch[DEM]
+        dy = np.gradient(dem, axis=0)
+        dx = np.gradient(dem, axis=1)
+        slope = np.sqrt(dx**2 + dy**2)
+        return slope
+
+    def engineer_features(self, patch: np.ndarray) -> np.ndarray:
+        """
+        Takes a (13, H, W) raw patch and returns a (24, H, W) enriched array:
+
+        Channels 1-13:  Original 13 bands (normalised)
+        Channel 13:     NDVI
+        Channel 14:     SAVI
+        Channel 15:     MSAVI
+        Channel 16:     MNDWI
+        Channel 17:     NDWI
+        Channel 18:     NDBI
+        Channel 19:     BSI
+        Channel 20:     Red Edge index (Band 5 — top Ghana contributor)
+        Channel 21:     SAR cross-pol ratio (VH/VV)
+        Channel 22:     Slope (DEM derivative)
+        Channel 23:     VV - VH difference (SAR texture proxy)
+        """
+        indices = np.stack(
+            [
+                self.compute_ndvi(patch),  # 13
+                self.compute_savi(patch),  # 14
+                self.compute_msavi(patch),  # 15
+                self.compute_mndwi(patch),  # 16
+                self.compute_ndwi(patch),  # 17
+                self.compute_ndbi(patch),  # 18
+                self.compute_bsi(patch),  # 19
+                self.compute_re_index(patch),  # 20
+                self.compute_sar_ratio(patch),  # 21
+                self.compute_terrain_features(patch),  # 22
+                patch[VV] - patch[VH],  # 23 — VV-VH difference
+            ],
+            axis=0,
+        )
+
+        return torch.from_numpy(np.concatenate([patch, indices], axis=0))
 
 
 def make_splits(
@@ -180,7 +342,7 @@ def make_splits(
     val_frac_2022: float = 0.70,
     test_frac_2022: float = 0.05,
     seed: int = 42,
-) -> Tuple[Dataset, Dataset, Dataset]:
+) -> Tuple[Dataset, Dataset, Dataset, List[np.ndarray], List, List]:
     """Build train/val/test datasets across the 2016 and 2022 scenes.
 
     Train = all of 2016 plus ``train_frac_2022`` of 2022; val and test are
@@ -244,5 +406,11 @@ def make_splits(
     train_ds = ConcatDataset([ds_2016, Subset(ds_2022_train, train_idx)])
     val_ds = Subset(ds_2022_val, val_idx)
     test_ds = Subset(ds_2022_test, test_idx)
+    test_rgbs = [
+        (ds_2022_test.retrieve_image_cv2(i), ds_2022_test.retrieve_mask(i))
+        for i in test_idx
+    ]
+    test_coords = [ds_2022_test.retrieve_coordinates(i) for i in test_idx]
+    test_bounds = [ds_2022_test.retrieve_bounds(i) for i in test_idx]
 
-    return train_ds, val_ds, test_ds
+    return train_ds, val_ds, test_ds, test_rgbs, test_coords, test_bounds
