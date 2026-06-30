@@ -11,6 +11,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
+import folium
+from folium.plugins import MarkerCluster
 
 
 EPS = 1e-8
@@ -23,8 +25,6 @@ def setup_folium(location, zoom=None, width=None, height=None):
     control over the rendered width/height, so the map isn't forced into a
     tiny inline default.
     """
-    import folium
-
     fig = folium.Figure(width=width, height=height)
     map_obj = folium.Map(location=location, zoom_start=zoom)
     map_obj.add_to(fig)
@@ -51,8 +51,6 @@ def build_mine_map(
     without losing the true footprint once you zoom in. If ground-truth
     masks are also provided they're shown in the popup for comparison.
     """
-    import folium
-    from folium.plugins import MarkerCluster
 
     if center is None:
         center = coordinates[0]
@@ -127,8 +125,6 @@ def build_patch_map(
     highlights a search result. ``coordinates``/``bounds`` must already be in
     WGS84 (lat, lon); see ``SmallMinesDataset.retrieve_bounds``.
     """
-    import folium
-
     lat, lon = coordinates[index]
     (south, west), (north, east) = bounds[index]
 
@@ -396,6 +392,3 @@ class FocalDiceLoss(nn.Module):
         return (
             self.focal_weight * focal + (1 - self.focal_weight) * dice.mean()
         )
-
-
-criterion = FocalDiceLoss(alpha=0.75, gamma=2.0, focal_weight=0.5)

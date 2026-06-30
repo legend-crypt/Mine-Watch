@@ -155,7 +155,7 @@ def check_accuracy(
     recall = recall_metric.compute()
 
     print(
-        f"Epoch {epoch+1}/{num_epochs} | Val Loss {val_loss:.4f} | Val Acc {accuracy:.2%}| IoU Score {iou_score:.2%} | F1 Score {f1_score:.2%} | Accuracy {accuracy:.2%} | Precision {precision:.2%} | Recall {recall:.2%}"
+        f"Epoch {epoch+1}/{num_epochs} | Val Loss {val_loss:.4f} | Val Acc {accuracy:.2%}| IoU Score {iou_score:.2%} | F1 Score {f1_score:.2%} | Precision {precision:.2%} | Recall {recall:.2%}"
     )
     return {
         "val_loss": val_loss,
