@@ -155,7 +155,6 @@ class SmallMinesDataset(Dataset):
     def retrieve_mask(self, index: int) -> PILImage.Image:
         """Return the original mask as a PIL Image."""
         mask_path = f"{self.mask_dir}/MASK_GH_{index+1:04d}_{self.year}.tif"
-        # print(f"Loading mask: {mask_path}")
         with rasterio.open(mask_path) as src:
             mask = src.read(1)
         msk_pil = PILImage.fromarray(mask.astype(np.uint8) * 255)

@@ -67,18 +67,24 @@ def build_mine_map(
         if predictions is not None and idx < len(predictions):
             pred_mask = np.asarray(predictions[idx]).astype(np.float32)
             mine_fraction = float(pred_mask.mean()) if pred_mask.size else 0.0
+            pred_mine_area_sqkm = get_mining_area(pred_mask)
             detected = mine_fraction >= pred_threshold
             color = "red" if detected else "green"
             popup_lines = [
                 f"<b>Patch {idx}</b>",
                 f"Lat, Lon: ({lat:.5f}, {lon:.5f})",
                 f"Predicted mine area: {mine_fraction:.2%}",
+                f"Predicted mine area: {pred_mine_area_sqkm:.2f} sq km",
             ]
             if masks is not None and idx < len(masks):
                 gt_mask = np.asarray(masks[idx]).astype(np.float32)
                 gt_fraction = float(gt_mask.mean()) if gt_mask.size else 0.0
+                gt_mine_area_sqkm = get_mining_area(gt_mask)
                 popup_lines.append(
                     f"Ground-truth mine area: {gt_fraction:.2%}"
+                )
+                popup_lines.append(
+                    f"Ground-truth mine area: {gt_mine_area_sqkm:.2f} sq km"
                 )
             tooltip = f"Patch {idx} — {mine_fraction:.1%} mine"
         else:
@@ -137,10 +143,18 @@ def build_patch_map(
         pred_mask = np.asarray(prediction).astype(np.float32)
         mine_fraction = float(pred_mask.mean()) if pred_mask.size else 0.0
         popup_lines.append(f"Predicted mine area: {mine_fraction:.2%}")
+        pred_mine_are_sqkm = get_mining_area(pred_mask)
+        popup_lines.append(
+            f"Predicted mine area: {pred_mine_are_sqkm:.2f} sq km"
+        )
     if mask is not None:
         gt_mask = np.asarray(mask).astype(np.float32)
         gt_fraction = float(gt_mask.mean()) if gt_mask.size else 0.0
         popup_lines.append(f"Ground-truth mine area: {gt_fraction:.2%}")
+        gt_mine_area_sqkm = get_mining_area(gt_mask)
+        popup_lines.append(
+            f"Ground-truth mine area: {gt_mine_area_sqkm:.2f} sq km"
+        )
 
     folium.Rectangle(
         bounds=[[south, west], [north, east]],
@@ -392,3 +406,16 @@ class FocalDiceLoss(nn.Module):
         return (
             self.focal_weight * focal + (1 - self.focal_weight) * dice.mean()
         )
+
+
+def get_mining_area(pred_mask: np.ndarray, resolution: float = 10.0) -> float:
+    """Calculate the estimated mining area in square meters from a predicted mask.
+
+    Args:
+        pred_mask (np.ndarray): A binary mask of shape (H, W) where 1 indicates mining areas and 0 indicates non-mining areas.
+        resolution (float): The spatial resolution of the satellite imagery in meters per pixel. Default is 10.0 meters.
+    """
+    num_mining_pixels = np.sum(pred_mask)
+
+    area_sqkm = num_mining_pixels * (resolution**2) / 1e6
+    return area_sqkm
