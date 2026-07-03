@@ -10,9 +10,6 @@ from __future__ import annotations
 
 import math
 import os
-import random
-import re
-import tempfile
 from typing import Callable, List, Optional, Tuple
 
 import cv2
@@ -33,46 +30,6 @@ VV, VH = 10, 11
 DEM = 12
 
 EPS = 1e-8
-
-
-def _band_normalize(
-    band: np.ndarray, low: float = 1.0, high: float = 99.0
-) -> np.ndarray:
-    """Per-band percentile clip + linear scale to ``[0, 1]``.
-
-    Unlike ``_percentile_stretch`` (which stretches jointly across bands for
-    natural-looking RGB display), model-input bands are normalized
-    independently since each has its own physical reflectance range.
-    """
-    lo, hi = np.percentile(band, [low, high])
-    if hi <= lo:
-        return np.zeros_like(band, dtype=np.float32)
-    return np.clip((band - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
-
-
-def _percentile_stretch(
-    image: np.ndarray,
-    low: float = 1.0,
-    high: float = 99.0,
-    gamma: float = 1.8,
-) -> np.ndarray:
-    """Contrast-stretch + gamma-correct a scene for natural-looking RGB.
-
-    The [low, high] percentiles are computed jointly across all bands (not
-    per-band) so the relative brightness ratios between R/G/B are preserved
-    -- stretching each band independently flattens those ratios and makes
-    vegetation look gray/muted instead of green. Gamma correction then
-    brightens midtones the way display-oriented satellite composites do,
-    since raw reflectance is much darker than the eye expects.
-    """
-    lo, hi = np.percentile(image, [low, high])
-    out = (
-        np.clip((image - lo) / (hi - lo), 0.0, 1.0)
-        if hi > lo
-        else np.zeros_like(image)
-    )
-    out = out ** (1.0 / gamma)
-    return out * 255.0
 
 
 class SmallMinesDataset(Dataset):
@@ -106,10 +63,8 @@ class SmallMinesDataset(Dataset):
 
     def __getitem__(self, index: int):
 
-        # image = self.retrieve_image(index)
         mask = self.retrieve_mask(index)
         patch = self.retrieve_patch(index)
-        # image = self.retrieve_features(index)
         image = self.engineer_features(patch)
 
         if self.transform is not None:
@@ -117,19 +72,6 @@ class SmallMinesDataset(Dataset):
         if self.mask_transform is not None:
             mask = self.mask_transform(mask)
         return image, mask
-
-    def retrieve_image(self, index: int) -> PILImage.Image:
-        """Return the original image as a PIL Image."""
-        img_path = f"{self.image_dir}/IMG_GH_{index+1:04d}_{self.year}.tif"
-        # print(f"Loading image: {img_path}")
-        with rasterio.open(img_path) as src:
-            image = src.read(list(self.rgb_bands)).astype(np.float32)
-        image = np.nan_to_num(image, nan=0.0, posinf=0.0, neginf=0.0)
-        image = _percentile_stretch(image)
-        img = PILImage.fromarray(
-            np.transpose(image, (1, 2, 0)).astype(np.uint8)
-        )
-        return img.convert("RGB")
 
     def retrieve_image_cv2(self, index: int) -> PILImage.Image:
         """Return the image as a PIL Image, contrast-enhanced via OpenCV CLAHE.
@@ -325,6 +267,13 @@ class SmallMinesDataset(Dataset):
 
         return torch.from_numpy(np.concatenate([patch, indices], axis=0))
 
+    def engineer_features_13_bands(self, index: int) -> np.ndarray:
+        img_path = f"{self.image_dir}/IMG_GH_{index+1:04d}_{self.year}.tif"
+        with rasterio.open(img_path) as src:
+            image = src.read(list(range(1, 14))).astype(np.float32)
+        image = np.nan_to_num(image, nan=0.0, posinf=0.0, neginf=0.0)
+        return torch.from_numpy(image)
+
 
 def make_splits(
     img_dir_2016: str,
@@ -394,7 +343,6 @@ def make_splits(
     )
 
     indices = list(range(len(ds_2022_train)))
-    random.Random(seed).shuffle(indices)
 
     n_train = round(len(indices) * train_frac_2022)
     n_val = round(len(indices) * val_frac_2022)

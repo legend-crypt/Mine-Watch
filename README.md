@@ -4,7 +4,7 @@ Semantic segmentation pipeline for detecting illegal/artisanal small-scale minin
 ("galamsey") sites in Ghana from multi-band satellite imagery, with results
 rendered on interactive maps.
 
-Dataset Use: https://huggingface.co/datasets/ellaampy/SmallMinesDS
+Dataset Used: https://huggingface.co/datasets/ellaampy/SmallMinesDS
 
 ## Overview
 
@@ -84,9 +84,3 @@ pip install torch torchvision numpy matplotlib opencv-python rasterio \
 Place the dataset under `SmallMinesDS/<year>/{IMAGE,MASK}/` as described
 above, matching the paths configured in the notebook (`TRAIN_IMG_DIR`,
 `VAL_IMG_DIR`, etc.).
-
-## Ideas / TODO
-
-- Saliency maps to inspect which input regions/bands drive predictions.
-- Confusion matrix for per-class error analysis.
-- Estimate physical extent of damage (area) from predicted masks.

@@ -1,11 +1,8 @@
 """Shared utilities: loaders, checkpoints, metrics, predictions."""
 
 from __future__ import annotations
-
 from typing import Iterable, Optional, Sequence, Tuple
-
 import torch
-import torchvision
 from torch.utils.data import DataLoader
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import folium
 from folium.plugins import MarkerCluster
+import cv2
 
 
 EPS = 1e-8
@@ -419,3 +417,136 @@ def get_mining_area(pred_mask: np.ndarray, resolution: float = 10.0) -> float:
 
     area_sqkm = num_mining_pixels * (resolution**2) / 1e6
     return area_sqkm
+
+
+class GradCAM:
+    """
+    GradCAM for a U-Net segmentation model with 24-channel input.
+
+    Hooks into a target layer, captures activations and gradients,
+    and produces a spatial heatmap of where the model focused.
+    """
+
+    def __init__(self, model: torch.nn.Module, target_layer: torch.nn.Module):
+        self.model = model
+        self.target_layer = target_layer
+        self.activations = None
+        self.gradients = None
+        self._register_hooks()
+
+    def _register_hooks(self):
+        def forward_hook(module, input, output):
+            self.activations = output.detach()
+
+        def backward_hook(module, grad_input, grad_output):
+            self.gradients = grad_output[0].detach()
+
+        self.target_layer.register_forward_hook(forward_hook)
+        self.target_layer.register_full_backward_hook(backward_hook)
+
+    def generate(
+        self, patch: torch.Tensor, device: str = "cpu"
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Run GradCAM on a single patch.
+
+        Parameters
+        ----------
+        patch  : (1, 24, H, W) normalised input tensor
+
+        Returns
+        cam        : (H, W) float32, upsampled heatmap in [0, 1]
+        pred_mask  : (H, W) uint8 binary prediction
+        """
+        self.model.eval()
+        patch = patch.to(device)
+        patch.requires_grad_(True)
+
+        # Forward pass
+        logits = self.model(patch)
+        probs = torch.sigmoid(logits)
+        pred_mask = (probs > 0.5).squeeze().cpu().numpy().astype(np.uint8)
+
+        # focuses GradCAM on mining regions, not background
+        mining_score = (
+            probs[probs > 0.5].mean() if (probs > 0.5).any() else probs.mean()
+        )
+
+        self.model.zero_grad()
+        mining_score.backward()
+
+        # GradCAM weights = global average pool of gradients
+        weights = self.gradients.mean(dim=(2, 3), keepdim=True)  # (1, C, 1, 1)
+
+        # Weighted sum of activation maps
+        cam = (weights * self.activations).sum(
+            dim=1, keepdim=True
+        )  # (1, 1, H', W')
+        cam = F.relu(cam)
+
+        # Upsample to input resolution (128×128)
+        H, W = patch.shape[2], patch.shape[3]
+        cam = F.interpolate(
+            cam, size=(H, W), mode="bilinear", align_corners=False
+        )
+
+        # Normalise to [0, 1]
+        cam = cam.squeeze().cpu().numpy()
+        cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+
+        return cam, pred_mask
+
+
+def visualise_gradcam(
+    cam: np.ndarray,
+    pred_mask: np.ndarray,
+    true_mask: np.ndarray = None,
+    save_path: str = None,
+    rgb_img: np.ndarray = None,
+):
+    """
+    Produces a 4-panel (or 5-panel) figure:
+      [RGB input] [Predicted mask] [GradCAM heatmap]
+      [RGB + CAM overlay] [True mask — optional]
+    """
+    n_panels = 5 if true_mask is not None else 4
+    fig, axes = plt.subplots(1, n_panels, figsize=(4.5 * n_panels, 4.5))
+
+    # Panel 1 — RGB input
+    axes[0].imshow(rgb_img)
+    axes[0].set_title("Input (RGB)", fontsize=11)
+    axes[0].axis("off")
+
+    # Panel 2 — Predicted mask
+    axes[1].imshow(pred_mask, cmap="gray", vmin=0, vmax=1)
+    axes[1].set_title("Predicted Mask", fontsize=11)
+    axes[1].axis("off")
+
+    # Panel 3 — Raw GradCAM heatmap
+    im = axes[2].imshow(cam, cmap="jet", vmin=0, vmax=1)
+    axes[2].set_title("GradCAM Heatmap", fontsize=11)
+    axes[2].axis("off")
+    plt.colorbar(im, ax=axes[2], fraction=0.046, pad=0.04)
+
+    # Panel 4 — RGB + GradCAM overlay
+    cam_resized = cv2.resize(cam, (rgb_img.size[0], rgb_img.size[1]))
+    cam_color = cv2.applyColorMap(
+        np.uint8(255 * cam_resized), cv2.COLORMAP_JET
+    )
+    cam_color = cv2.cvtColor(cam_color, cv2.COLOR_BGR2RGB)
+    superimposed = cv2.addWeighted(np.array(rgb_img), 0.6, cam_color, 0.2, 0)
+
+    axes[3].imshow(superimposed)
+    axes[3].set_title("Overlay (RGB + GradCAM)", fontsize=11)
+    axes[3].axis("off")
+
+    # Panel 5 — Ground truth mask (optional)
+    axes[4].imshow(true_mask.squeeze(), cmap="gray", vmin=0, vmax=1)
+    axes[4].set_title("Ground Truth Mask", fontsize=11)
+    axes[4].axis("off")
+
+    fig.suptitle("MineWatch GradCAM Analysis", fontsize=13, fontweight="bold")
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=200, bbox_inches="tight")
+        print(f"Saved to {save_path}")
